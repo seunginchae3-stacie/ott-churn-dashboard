@@ -238,12 +238,15 @@ def rate_bar(df, dim, base, y_max, height=300):
     t = rate_table(df, dim)
     if dim == 'pay_ko':
         t = t.sort_values('이탈률', ascending=False)
+    names = t[dim].astype(str)
+    if dim == 'tenure_group':
+        names = names.str.replace(' ', '<br>').str.replace('~', '~<br>')
+    people = t['이탈자'].astype(str) + '/' + t['고객수'].astype(str)   # 이탈률 옆에 항상 인원수를 함께 표시
     fig = go.Figure(go.Bar(
-        x=t[dim].astype(str).str.replace(' ', '<br>').str.replace('~', '~<br>') if dim == 'tenure_group'
-        else t[dim].astype(str), y=t['이탈률'], width=0.6,
+        x=names + '<br>' + people, y=t['이탈률'], width=0.6,
         marker=dict(color=np.where(t['이탈률'] > base, C_HIGH, C_LOW), cornerradius=4),
         customdata=t[['고객수', '이탈자']],
-        hovertemplate='%{x}<br>이탈률 %{y:.1f}%<br>고객 %{customdata[0]}명 중 %{customdata[1]}명 이탈<extra></extra>'))
+        hovertemplate='이탈률 %{y:.1f}%<br>고객 %{customdata[0]}명 중 %{customdata[1]}명 이탈<extra></extra>'))
     fig.add_hline(y=base, line_dash='dash', line_color=C_LINE, line_width=1.5)
     # 숫자가 평균 점선과 겹치는 막대는 숫자를 점선 위로 올림
     label_y = np.where((t['이탈률'] <= base) & (t['이탈률'] + y_max * 0.09 > base), base, t['이탈률'])
@@ -251,7 +254,7 @@ def rate_bar(df, dim, base, y_max, height=300):
                              textposition='top center', textfont_size=11, cliponaxis=False, hoverinfo='skip'))
     fig.update_layout(height=height, margin=dict(l=0, r=0, t=20, b=0), showlegend=False,
                       yaxis=dict(title='이탈률(%)', range=[0, y_max], dtick=20),
-                      xaxis=dict(type='category', tickangle=0))
+                      xaxis=dict(type='category', tickangle=0, tickfont_size=11))
     return fig
 
 
@@ -290,7 +293,7 @@ def grade_of(score):
 
 
 scored = eda.assign(위험점수=oof_score.round(1), 등급=[grade_of(s) for s in oof_score])
-grade_stat = scored.groupby('등급')['churn'].agg(['count', 'mean']).reindex(GRADES)
+grade_stat = scored.groupby('등급')['churn'].agg(['count', 'sum', 'mean']).reindex(GRADES)
 
 
 # ==========================================
@@ -333,9 +336,13 @@ my_grade = grade_of(my_score)
 # 5. 메인 화면
 # ==========================================
 st.title("📺 OTT 구독 고객 이탈 분석 · 예측 대시보드")
+st.markdown("**👥 보는 사람**: OTT 고객 유지(리텐션)·마케팅 담당자  \n"
+            "**✅ 결정할 것**: 어떤 고객에게 먼저 연락하고, 어떤 이탈 요인부터 개선할지")
+
 st.markdown("**전체 고객 현황** (고정값)")
 o1, o2, o3 = st.columns(3)
-o1.metric("전체 평균 이탈률", f"{base_rate:.1f}%")
+o1.metric("전체 평균 이탈률", f"{base_rate:.1f}%",
+          help=f"{len(eda):,}명 중 {int(eda['churn'].sum())}명이 이탈했습니다.")
 o2.metric("분석한 고객", f"{len(eda):,}명")
 o3.metric("이탈한 고객", f"{int(eda['churn'].sum()):,}명")
 
@@ -343,13 +350,13 @@ with st.expander("📖 이 앱은 무엇인가요? (처음이라면 펼쳐 보�
     st.markdown(f"""
 **만든 이유**: OTT 고객 이탈 분석 실습에서 찾은 이탈 요인을, 조건을 바꿔 가며 직접 확인할 수 있도록 노트북의 분석을 웹앱으로 옮겼습니다.
 
-| 탭 | 알 수 있는 것 |
-|---|---|
-| 📊 이탈 요인 분석 | 요금제·결제 수단·문의 횟수 등 구간별 이탈률, 이탈률이 높은 조건 조합, 낮은 만족도 고객의 비율 |
-| 🧪 고객 이탈 진단 | 왼쪽에서 정한 고객의 위험 점수가 높은 이유, 조건이 달라지면 점수가 어떻게 바뀌는지 |
-| 📋 위험 고객 목록 | 전체 고객을 위험 점수 순으로 정렬한 목록과 CSV 다운로드 |
-| 🤖 모델 성능 | 두 모델의 성적, 변수끼리 겹치는 정도, 기준 점수를 바꿀 때의 변화 |
-| 🧩 추가로 필요한 데이터 | 지금 데이터로 답할 수 없는 질문과, 이를 모으기 위한 설문 초안 |
+| 탭 | 알 수 있는 것 | 이 화면으로 결정할 것 |
+|---|---|---|
+| 📊 이탈 요인 분석 | 구간별 이탈률, 이탈률이 높은 조건 조합, 낮은 만족도 고객의 비율 | 어떤 이탈 요인과 고객 그룹부터 개선할지 |
+| 🧪 고객 이탈 진단 | 고객 한 명의 위험 점수와 이유, 조건이 달라질 때의 점수 | 이 고객에게 어떤 문제부터 확인할지 |
+| 📋 위험 고객 목록 | 위험 점수 순 고객 목록과 CSV 다운로드 | 누구에게 먼저 연락할지 |
+| 🤖 모델 성능 | 두 모델의 성적, 변수끼리 겹치는 정도, 기준 점수별 변화 | 몇 점부터 위험 고객으로 볼지 |
+| 🧩 추가로 필요한 데이터 | 지금 데이터로 답할 수 없는 질문, 설문 초안 | 앞으로 어떤 데이터를 모을지 |
 
 **데이터 처리**
 - 원본 {len(raw):,}행에서 중복 행과 비정상 나이를 제거한 **{len(eda):,}명**을 사용했습니다.
@@ -369,7 +376,7 @@ g = grade_stat.loc[my_grade]
 c1, c2, c3 = st.columns(3)
 c1.metric("이 고객의 위험 점수", f"{my_score:.0f}점", f"등급: {GRADE_ICON[my_grade]}", delta_color="off", delta_arrow="off",
           help="이탈 확률이 아니라 0~100 사이의 상대적인 위험 정도입니다.")
-c2.metric("같은 등급 고객의 실제 이탈률", f"{g['mean'] * 100:.1f}%", f"{int(g['count']):,}명 기준",
+c2.metric("같은 등급 고객의 실제 이탈률", f"{g['mean'] * 100:.1f}%", f"{int(g['count']):,}명 중 {int(g['sum']):,}명",
           delta_color="off", delta_arrow="off")
 c3.metric("점수를 가장 크게 높인 요인", my_contrib.idxmax() if my_contrib.max() > 0 else "없음",
           "평균 고객과 비교", delta_color="off", delta_arrow="off")
@@ -381,9 +388,10 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs(["📊 이탈 요인 분석", "🧪 고�
 # TAB 1. 이탈 요인 분석 (EDA)
 # ------------------------------------------
 with tab1:
+    st.markdown("✅ **결정할 것**: 어떤 이탈 요인과 고객 그룹부터 개선할지")
     st.subheader("어떤 고객이 많이 떠났을까?")
     st.caption(f"점선은 전체 평균 이탈률 {base_rate:.1f}%입니다. 평균보다 높으면 빨강, 낮으면 파랑으로 표시했습니다. "
-               "여섯 그래프의 세로축을 똑같이 맞춰 막대 길이를 서로 비교할 수 있습니다. 막대에 마우스를 올리면 고객 수가 나와요.")
+               "여섯 그래프의 세로축을 똑같이 맞춰 막대 길이를 서로 비교할 수 있습니다. 막대 아래 숫자는 이탈자/고객 수(명)예요.")
     y_max = max(rate_table(eda, d)['이탈률'].max() for d in SIX_DIMS) * 1.1
     for row in (SIX_DIMS[:3], SIX_DIMS[3:]):
         for col, dim in zip(st.columns(3), row):
@@ -446,8 +454,8 @@ with tab1:
         enough = combos[combos['고객수'] >= min_n]
         top = enough.sort_values('이탈률' if by == "실제 이탈률" else '평균점수', ascending=False).head(10)
         st.dataframe(pd.DataFrame({
-            '조합': top['조합'], '고객 수': top['고객수'], '이탈자': top['이탈자'],
-            '실제 이탈률': top['이탈률'], '평균 위험 점수': top['평균점수'],
+            '조합': top['조합'], '실제 이탈률': top['이탈률'],
+            '이탈 인원': [f"{n}명 중 {c}명" for n, c in zip(top['고객수'], top['이탈자'])], '평균 위험 점수': top['평균점수'],
         }), hide_index=True, width='stretch', column_config={
             '조합': st.column_config.TextColumn(width='large'),
             '실제 이탈률': st.column_config.NumberColumn(format="%.1f%%"),
@@ -460,10 +468,11 @@ with tab1:
     h1, h2 = st.columns(2)
     dim_y = h1.selectbox("세로 기준", list(DIM_LABELS), index=0, format_func=DIM_LABELS.get)
     dim_x = h2.selectbox("가로 기준", [d for d in DIM_LABELS if d != dim_y], index=3, format_func=DIM_LABELS.get)
-    pair = eda.groupby([dim_y, dim_x], observed=True)['churn'].agg(['count', 'mean'])
+    pair = eda.groupby([dim_y, dim_x], observed=True)['churn'].agg(['count', 'sum', 'mean'])
     rate = pair['mean'].unstack() * 100
     cnt = pair['count'].unstack().fillna(0).astype(int)
-    text = [[f"{rate.iat[i, j]:.0f}%{'*' if cnt.iat[i, j] < MIN_N else ''}<br>({cnt.iat[i, j]}명)" if cnt.iat[i, j] else "" for j in range(rate.shape[1])]
+    left_n = pair['sum'].unstack().fillna(0).astype(int)
+    text = [[f"{rate.iat[i, j]:.0f}%{'*' if cnt.iat[i, j] < MIN_N else ''}<br>{left_n.iat[i, j]}/{cnt.iat[i, j]}명" if cnt.iat[i, j] else "" for j in range(rate.shape[1])]
             for i in range(rate.shape[0])]
     fig = go.Figure(go.Heatmap(
         z=rate.values, x=rate.columns.astype(str), y=rate.index.astype(str), text=text, texttemplate='%{text}',
@@ -472,7 +481,7 @@ with tab1:
     fig.update_layout(height=120 + 65 * len(rate), margin=dict(l=0, r=0, t=10, b=0),
                       yaxis=dict(autorange='reversed', type='category'), xaxis=dict(type='category'))
     st.plotly_chart(fig, width='stretch')
-    st.caption(f"괄호 안은 고객 수입니다. * 표시는 {MIN_N}명 미만인 칸으로, 한두 명 차이로 이탈률이 크게 움직이니 참고만 하세요."
+    st.caption(f"아래 숫자는 이탈자/고객 수입니다. * 표시는 {MIN_N}명 미만인 칸으로, 한두 명 차이로 이탈률이 크게 움직이니 참고만 하세요."
                + (" 만족도는 설문 응답자만 포함됩니다." if 'sat_group' in (dim_x, dim_y) else ""))
 
     st.markdown("**두 조건만 보면 충분할까?**")
@@ -496,15 +505,17 @@ with tab1:
 
     def spread(dim):
         t = rate_table(eda, dim)
-        return ' → '.join(f"{n} {r:.1f}%" for n, r in zip(t[dim], t['이탈률'])).replace('~', r'\~')  # ~가 취소선으로 바뀌지 않게 처리
+        if dim == 'pay_ko':
+            t = t.sort_values('이탈률', ascending=False)
+        return ' → '.join(f"{n} {r:.1f}%({c}/{m}명)"
+                          for n, r, c, m in zip(t[dim], t['이탈률'], t['이탈자'], t['고객수'])).replace('~', r'\~')  # ~가 취소선으로 바뀌지 않게 처리
 
     def corr(col):
         return f"상관계수 {eda[col].corr(eda['churn']):+.2f}"
 
-    p = rate_table(eda, 'pay_ko').set_index('pay_ko')['이탈률']
     st.table(pd.DataFrame([
         ['요금제가 높을수록 이탈이 적다', spread('plan_type')],
-        ['결제 수단에 따라 이탈이 다르다', ', '.join(f"{k} {v:.1f}%" for k, v in p.sort_values(ascending=False).items())],
+        ['결제 수단에 따라 이탈이 다르다', spread('pay_ko').replace(' → ', ', ')],
         ['문의가 많을수록 이탈이 많다', f"{corr('support_tickets')}, {spread('ticket_group')}"],
         ['만족도가 높을수록 이탈이 적다', f"{corr('satisfaction_score')}, {spread('sat_group')}"],
         ['오래 구독할수록 이탈이 적다', f"{corr('tenure_months')}, {spread('tenure_group')}"],
@@ -517,6 +528,7 @@ with tab1:
 # TAB 2. 고객 이탈 진단 & 조건 바꿔 보기
 # ------------------------------------------
 with tab2:
+    st.markdown("✅ **결정할 것**: 이 고객에게 어떤 문제부터 확인할지")
     left, right = st.columns([3, 2])
     with left:
         st.subheader("왜 이 점수가 나왔을까?")
@@ -538,8 +550,8 @@ with tab2:
         st.dataframe(pd.DataFrame({
             '등급': [GRADE_ICON[k] for k in GRADES],
             '점수 구간': [f"{cut_high:.0f}점 이상", f"{cut_mid:.0f}~{cut_high:.0f}점", f"{cut_mid:.0f}점 미만"],
-            '고객 수': grade_stat['count'].values,
             '실제 이탈률': [f"{v * 100:.1f}%" for v in grade_stat['mean']],
+            '인원': [f"{n}명 중 {c}명" for n, c in zip(grade_stat['count'], grade_stat['sum'])],
         }), hide_index=True, width='stretch')
         st.caption("각 고객의 점수는 그 고객을 빼고 학습한 모델로 매겼습니다.")
 
@@ -568,6 +580,7 @@ with tab2:
 # TAB 3. 위험 고객 목록
 # ------------------------------------------
 with tab3:
+    st.markdown("✅ **결정할 것**: 누구에게 먼저 연락할지")
     st.subheader("위험 점수가 높은 고객부터 보기")
     f1, f2, f3, f4 = st.columns([2, 2, 2, 1], vertical_alignment='bottom')
     f_grade = f1.multiselect("등급", GRADES, default=['높음'], format_func=GRADE_ICON.get)
@@ -611,6 +624,7 @@ with tab3:
 with tab4:
     test = models['test']
     y_te = test['y']
+    st.markdown("✅ **결정할 것**: 몇 점부터 위험 고객으로 볼지")
     st.subheader("모델은 이탈 고객을 얼마나 잘 찾았을까?")
     st.caption(f"학습에 쓰지 않은 시험용 고객 {len(y_te)}명(이탈 {int(y_te.sum())}명)으로 채점했습니다. 기준 점수는 50점입니다.")
     names = ['로지스틱 회귀', '랜덤 포레스트']
@@ -686,6 +700,7 @@ with tab4:
 # TAB 5. 추가로 필요한 데이터
 # ------------------------------------------
 with tab5:
+    st.markdown("✅ **결정할 것**: 앞으로 어떤 데이터를 모을지")
     st.subheader("지금 데이터로는 답할 수 없는 질문")
     st.caption("현재 CSV에는 해지 이유, 요금제 변경 이력, 마지막 시청일 열이 없습니다. 아래는 수치가 아니라 앞으로 모아야 할 항목입니다.")
     st.table(pd.DataFrame([
