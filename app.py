@@ -1,3 +1,4 @@
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
 # ==========================================
 # 0. 페이지 기본 설정 & 공통 상수
@@ -45,6 +46,9 @@ DIM_LABELS = {
     'watch_group': '주당 시청 시간', 'tenure_group': '구독 기간',
     'sat_group': '만족도', 'gender_ko': '성별',
 }
+# 이탈률을 비교하는 핵심 조건 6가지 (성별·나이는 이탈과 관련이 거의 없어 제외)
+SIX_DIMS = ['pay_ko', 'plan_type', 'ticket_group', 'tenure_group', 'watch_group', 'sat_group']
+MIN_N = 20   # 이보다 고객이 적은 칸은 이탈률이 우연히 크게 흔들릴 수 있음
 
 
 # ==========================================
@@ -145,8 +149,68 @@ def train_models(raw):
     # (3) 새 고객 진단용 모델: 전체 데이터로 학습
     med_all = X[NUM_MISSING_COLS].median()
     final = new_logistic().fit(X.fillna(med_all), y)
-    return dict(test=test, importance=importance, oof=oof, final=final,
+    z = pd.DataFrame(final[0].transform(X.fillna(med_all)) * final[1].coef_[0], columns=X.columns)
+    weight = z.T.groupby(factor_of).sum().T.abs().mean().drop(['나이', '성별'])
+    weight = (weight / weight.sum() * 100).sort_values(ascending=False)
+    return dict(weight=weight, test=test, importance=importance, oof=oof, final=final,
                 medians=med_all, columns=X.columns)
+
+
+@st.cache_data(show_spinner="조건 조합을 비교하는 중...")
+def compare_factor_sets(raw):
+    """요인을 하나씩 늘려 가며 예측력(ROC-AUC)을 비교. 채점은 항상 학습에 쓰지 않은 고객으로 함"""
+    df = drop_bad_rows(raw)
+    X, y = encode(df), df['churn']
+    folds = list(StratifiedKFold(5, shuffle=True, random_state=42).split(X, y))
+
+    def auc(cols, interact=False):
+        prob = np.zeros(len(X))
+        for tr, te in folds:
+            m = X.iloc[tr][NUM_MISSING_COLS].median()
+            model = new_logistic()
+            if interact:
+                model = make_pipeline(StandardScaler(), PolynomialFeatures(2, interaction_only=True, include_bias=False),
+                                      StandardScaler(), LogisticRegression(class_weight='balanced', max_iter=3000))
+            model.fit(X.iloc[tr].fillna(m)[cols], y.iloc[tr])
+            prob[te] = model.predict_proba(X.iloc[te].fillna(m)[cols])[:, 1]
+        return roc_auc_score(y, prob)
+
+    def cols_of(factors):
+        return [c for c in X.columns if factor_of(c) in factors]
+
+    left = [f for f in dict.fromkeys(FACTOR_KO.values()) if f not in ('나이', '성별')]
+    chosen, steps = [], []
+    while left:
+        best_auc, best = max((auc(cols_of(chosen + [f])), f) for f in left)
+        chosen.append(best)
+        left.remove(best)
+        steps.append((len(chosen), best, best_auc))
+    six = cols_of(chosen)
+    return dict(steps=steps, interact=auc(six, interact=True),
+                no_fee=auc([c for c in six if c != 'monthly_fee']))
+
+
+@st.cache_data
+def vif_table(raw):
+    """분산팽창계수(VIF): 한 변수가 다른 변수들과 얼마나 겹치는지. 보통 10 이상이면 겹침이 심하다고 봄"""
+    X = encode(drop_bad_rows(raw))
+    X = X.fillna(X.median()).drop(columns=['gender_Male', 'plan_type_Basic', 'payment_method_Card'])
+    v = pd.Series(np.diag(np.linalg.inv(X.corr().to_numpy())), index=X.columns)
+    return v[~v.index.str.endswith('_is_missing')].sort_values(ascending=False)
+
+
+@st.cache_data
+def combo_table(scored, dims, k):
+    """조건 k개를 겹친 모든 조합의 고객 수·이탈자·이탈률·평균 위험 점수"""
+    out = []
+    for c in combinations(dims, k):
+        g = scored.groupby(list(c), observed=True).agg(고객수=('churn', 'count'), 이탈자=('churn', 'sum'),
+                                                       평균점수=('위험점수', 'mean')).reset_index()
+        g['조합'] = [' + '.join(f"{DIM_LABELS[d]} {v}" for d, v in zip(c, row)) for row in g[list(c)].to_numpy()]
+        out.append(g[['조합', '고객수', '이탈자', '평균점수']])
+    t = pd.concat(out, ignore_index=True)
+    t['이탈률'] = t['이탈자'] / t['고객수'] * 100
+    return t
 
 
 def factor_of(col):
@@ -169,7 +233,7 @@ def rate_table(df, dim):
     return t
 
 
-def rate_bar(df, dim, base, height=300):
+def rate_bar(df, dim, base, y_max, height=300):
     """구간별 이탈률 막대. 전체 평균보다 높으면 빨강, 아니면 파랑"""
     t = rate_table(df, dim)
     if dim == 'pay_ko':
@@ -178,12 +242,15 @@ def rate_bar(df, dim, base, height=300):
         x=t[dim].astype(str).str.replace(' ', '<br>').str.replace('~', '~<br>') if dim == 'tenure_group'
         else t[dim].astype(str), y=t['이탈률'], width=0.6,
         marker=dict(color=np.where(t['이탈률'] > base, C_HIGH, C_LOW), cornerradius=4),
-        text=[f"{r:.1f}%" for r in t['이탈률']], textposition='outside', cliponaxis=False,
         customdata=t[['고객수', '이탈자']],
         hovertemplate='%{x}<br>이탈률 %{y:.1f}%<br>고객 %{customdata[0]}명 중 %{customdata[1]}명 이탈<extra></extra>'))
     fig.add_hline(y=base, line_dash='dash', line_color=C_LINE, line_width=1.5)
+    # 숫자가 평균 점선과 겹치는 막대는 숫자를 점선 위로 올림
+    label_y = np.where((t['이탈률'] <= base) & (t['이탈률'] + y_max * 0.09 > base), base, t['이탈률'])
+    fig.add_trace(go.Scatter(x=fig.data[0].x, y=label_y, mode='text', text=[f"{r:.1f}%" for r in t['이탈률']],
+                             textposition='top center', textfont_size=11, cliponaxis=False, hoverinfo='skip'))
     fig.update_layout(height=height, margin=dict(l=0, r=0, t=20, b=0), showlegend=False,
-                      yaxis=dict(title='이탈률(%)', range=[0, max(t['이탈률'].max(), base) * 1.2]),
+                      yaxis=dict(title='이탈률(%)', range=[0, y_max], dtick=20),
                       xaxis=dict(type='category', tickangle=0))
     return fig
 
@@ -266,8 +333,11 @@ my_grade = grade_of(my_score)
 # 5. 메인 화면
 # ==========================================
 st.title("📺 OTT 구독 고객 이탈 분석 · 예측 대시보드")
-st.caption(f"진단 중인 고객: **{plan}** · **구독 {tenure}개월** · **{PAY_KO[pay]}** · **주 {watch:g}시간 시청** · "
-           f"**문의 {tickets}회** · **만족도 {f'{sat:.1f}점' if answered else '미응답'}**")
+st.markdown("**전체 고객 현황** (고정값)")
+o1, o2, o3 = st.columns(3)
+o1.metric("전체 평균 이탈률", f"{base_rate:.1f}%")
+o2.metric("분석한 고객", f"{len(eda):,}명")
+o3.metric("이탈한 고객", f"{int(eda['churn'].sum()):,}명")
 
 with st.expander("📖 이 앱은 무엇인가요? (처음이라면 펼쳐 보세요)"):
     st.markdown(f"""
@@ -275,10 +345,11 @@ with st.expander("📖 이 앱은 무엇인가요? (처음이라면 펼쳐 보�
 
 | 탭 | 알 수 있는 것 |
 |---|---|
-| 📊 이탈 요인 분석 | 요금제·결제 수단·문의 횟수 등 구간별 이탈률, 두 조건이 겹칠 때의 이탈률 |
+| 📊 이탈 요인 분석 | 요금제·결제 수단·문의 횟수 등 구간별 이탈률, 이탈률이 높은 조건 조합, 낮은 만족도 고객의 비율 |
 | 🧪 고객 이탈 진단 | 왼쪽에서 정한 고객의 위험 점수가 높은 이유, 조건이 달라지면 점수가 어떻게 바뀌는지 |
 | 📋 위험 고객 목록 | 전체 고객을 위험 점수 순으로 정렬한 목록과 CSV 다운로드 |
-| 🤖 모델 성능 | 두 모델의 성적, 기준 점수를 바꿀 때 재현율과 정밀도의 변화 |
+| 🤖 모델 성능 | 두 모델의 성적, 변수끼리 겹치는 정도, 기준 점수를 바꿀 때의 변화 |
+| 🧩 추가로 필요한 데이터 | 지금 데이터로 답할 수 없는 질문과, 이를 모으기 위한 설문 초안 |
 
 **데이터 처리**
 - 원본 {len(raw):,}행에서 중복 행과 비정상 나이를 제거한 **{len(eda):,}명**을 사용했습니다.
@@ -290,18 +361,21 @@ with st.expander("📖 이 앱은 무엇인가요? (처음이라면 펼쳐 보�
 - 등급은 전체 고객의 점수 순위로 나눕니다. 상위 20%는 높음, 그다음 30%는 주의, 나머지는 낮음입니다.
 """)
 
+st.markdown("**진단 중인 고객** (왼쪽 조건에 따라 바뀜)")
+st.caption(f"**{plan}** · **구독 {tenure}개월** · **{PAY_KO[pay]}** · **주 {watch:g}시간 시청** · "
+           f"**문의 {tickets}회** · **만족도 {f'{sat:.1f}점' if answered else '미응답'}**")
+
 g = grade_stat.loc[my_grade]
-c1, c2, c3, c4 = st.columns(4)
+c1, c2, c3 = st.columns(3)
 c1.metric("이 고객의 위험 점수", f"{my_score:.0f}점", f"등급: {GRADE_ICON[my_grade]}", delta_color="off", delta_arrow="off",
           help="이탈 확률이 아니라 0~100 사이의 상대적인 위험 정도입니다.")
 c2.metric("같은 등급 고객의 실제 이탈률", f"{g['mean'] * 100:.1f}%", f"{int(g['count']):,}명 기준",
           delta_color="off", delta_arrow="off")
 c3.metric("점수를 가장 크게 높인 요인", my_contrib.idxmax() if my_contrib.max() > 0 else "없음",
           "평균 고객과 비교", delta_color="off", delta_arrow="off")
-c4.metric("전체 평균 이탈률", f"{base_rate:.1f}%", f"{len(eda):,}명 중 {int(eda['churn'].sum())}명",
-          delta_color="off", delta_arrow="off")
 
-tab1, tab2, tab3, tab4 = st.tabs(["📊 이탈 요인 분석", "🧪 고객 이탈 진단", "📋 위험 고객 목록", "🤖 모델 성능"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["📊 이탈 요인 분석", "🧪 고객 이탈 진단", "📋 위험 고객 목록", "🤖 모델 성능",
+                                        "🧩 추가로 필요한 데이터"])
 
 # ------------------------------------------
 # TAB 1. 이탈 요인 분석 (EDA)
@@ -309,13 +383,77 @@ tab1, tab2, tab3, tab4 = st.tabs(["📊 이탈 요인 분석", "🧪 고객 이�
 with tab1:
     st.subheader("어떤 고객이 많이 떠났을까?")
     st.caption(f"점선은 전체 평균 이탈률 {base_rate:.1f}%입니다. 평균보다 높으면 빨강, 낮으면 파랑으로 표시했습니다. "
-               "막대에 마우스를 올리면 고객 수가 나와요.")
-    dims = ['pay_ko', 'plan_type', 'ticket_group', 'tenure_group', 'watch_group', 'sat_group']
-    for row in (dims[:3], dims[3:]):
+               "여섯 그래프의 세로축을 똑같이 맞춰 막대 길이를 서로 비교할 수 있습니다. 막대에 마우스를 올리면 고객 수가 나와요.")
+    y_max = max(rate_table(eda, d)['이탈률'].max() for d in SIX_DIMS) * 1.1
+    for row in (SIX_DIMS[:3], SIX_DIMS[3:]):
         for col, dim in zip(st.columns(3), row):
             with col:
                 st.markdown(f"**{DIM_LABELS[dim]}별 이탈률**" + (" (설문 응답자만)" if dim == 'sat_group' else ""))
-                st.plotly_chart(rate_bar(eda, dim, base_rate), width='stretch', key=f"bar_{dim}")
+                st.plotly_chart(rate_bar(eda, dim, base_rate, y_max), width='stretch', key=f"bar_{dim}")
+
+    st.divider()
+    st.subheader("낮은 만족도를 준 고객은 얼마나 될까?")
+    n_all, n_churn = len(eda), int(eda['churn'].sum())
+    low = eda[eda['satisfaction_score'] < 3]
+    n_resp, low_churn = int(eda['satisfaction_score'].notna().sum()), int(low['churn'].sum())
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric("전체 고객 중 1·2점대", f"{len(low) / n_all:.1%}", f"{n_all:,}명 중 {len(low)}명",
+              delta_color="off", delta_arrow="off")
+    q2.metric("설문 응답자 중 1·2점대", f"{len(low) / n_resp:.1%}", f"{n_resp:,}명 중 {len(low)}명",
+              delta_color="off", delta_arrow="off")
+    q3.metric("1·2점대 고객의 이탈률", f"{low_churn / len(low):.1%}" if len(low) else "-",
+              f"{len(low)}명 중 {low_churn}명", delta_color="off", delta_arrow="off")
+    q4.metric("전체 이탈자 중 1·2점대", f"{low_churn / n_churn:.1%}", f"{n_churn}명 중 {low_churn}명",
+              delta_color="off", delta_arrow="off")
+    sat_all = eda.assign(만족도=eda['sat_group'].cat.add_categories('미응답').fillna('미응답'))
+    sat_t = rate_table(sat_all, '만족도')
+    st.dataframe(pd.DataFrame({
+        '만족도': sat_t['만족도'].astype(str), '고객 수': sat_t['고객수'],
+        '전체 고객 중 비율': (sat_t['고객수'] / n_all * 100).map('{:.1f}%'.format),
+        '이탈자': sat_t['이탈자'], '이탈률': sat_t['이탈률'].map('{:.1f}%'.format),
+        '전체 고객 중 이탈자 비율': (sat_t['이탈자'] / n_all * 100).map('{:.1f}%'.format),
+    }), hide_index=True, width='stretch')
+    st.caption("1점대는 1점 이상 2점 미만, 2점대는 2점 이상 3점 미만입니다. 만족도를 남기지 않은 고객이 많으니 미응답 줄도 함께 봐 주세요.")
+
+    st.divider()
+    st.subheader("어떤 조합에서 가장 많이 떠났을까?")
+    w_col, c_col = st.columns([2, 3])
+    with w_col:
+        st.markdown("**조건별 가중치**")
+        wt = models['weight'].iloc[::-1]
+        fig = go.Figure(go.Bar(x=wt.values, y=wt.index, orientation='h', width=0.6,
+                               marker=dict(color=C_LOW, cornerradius=4),
+                               text=[f"{v:.0f}%" for v in wt], textposition='outside', cliponaxis=False,
+                               hovertemplate='%{y}: %{x:.1f}%<extra></extra>'))
+        fig.update_layout(height=300, margin=dict(l=0, r=0, t=10, b=0), showlegend=False,
+                          xaxis=dict(title='가중치(%, 합계 100)', range=[0, wt.max() * 1.2]))
+        st.plotly_chart(fig, width='stretch')
+        st.caption("사람이 정한 값이 아니라 모델이 데이터에서 배운 값입니다. 여섯 조건을 한꺼번에 넣었을 때 "
+                   "각 조건이 위험 점수를 평균적으로 얼마나 움직이는지 나타냅니다. 결제 수단 미등록처럼 해당 고객이 적은 조건은 "
+                   "그 고객에게 영향이 커도 전체 가중치는 작게 나옵니다.")
+    with c_col:
+        st.markdown("**조건 조합 순위 TOP 10**")
+        k1, k2 = st.columns(2)
+        k = k1.radio("겹칠 조건 수", [2, 3], horizontal=True, format_func=lambda v: f"{v}개")
+        by = k2.radio("정렬 기준", ["실제 이탈률", "가중치 반영 위험 점수"], horizontal=True)
+        use = st.multiselect("비교할 조건", SIX_DIMS, default=SIX_DIMS, format_func=DIM_LABELS.get)
+        min_n = st.slider("조합별 최소 고객 수", 5, 50, MIN_N, 5,
+                          help="고객이 너무 적은 조합은 한두 명만 떠나도 이탈률이 크게 뛰어서 순위에서 뺍니다.")
+    if len(use) < k:
+        st.info(f"비교할 조건을 {k}개 이상 골라 주세요.")
+    else:
+        combos = combo_table(scored, tuple(use), k)
+        enough = combos[combos['고객수'] >= min_n]
+        top = enough.sort_values('이탈률' if by == "실제 이탈률" else '평균점수', ascending=False).head(10)
+        st.dataframe(pd.DataFrame({
+            '조합': top['조합'], '고객 수': top['고객수'], '이탈자': top['이탈자'],
+            '실제 이탈률': top['이탈률'], '평균 위험 점수': top['평균점수'],
+        }), hide_index=True, width='stretch', column_config={
+            '조합': st.column_config.TextColumn(width='large'),
+            '실제 이탈률': st.column_config.NumberColumn(format="%.1f%%"),
+            '평균 위험 점수': st.column_config.NumberColumn(format="%.0f점")})
+        st.caption(f"가능한 조합 {len(combos):,}개 중 고객이 {min_n}명 이상인 {len(enough):,}개만 비교했습니다. "
+                   "만족도가 들어간 조합은 설문 응답자만 포함됩니다.")
 
     st.divider()
     st.subheader("두 조건이 겹치면 이탈률은?")
@@ -325,7 +463,7 @@ with tab1:
     pair = eda.groupby([dim_y, dim_x], observed=True)['churn'].agg(['count', 'mean'])
     rate = pair['mean'].unstack() * 100
     cnt = pair['count'].unstack().fillna(0).astype(int)
-    text = [[f"{rate.iat[i, j]:.0f}%<br>({cnt.iat[i, j]}명)" if cnt.iat[i, j] else "" for j in range(rate.shape[1])]
+    text = [[f"{rate.iat[i, j]:.0f}%{'*' if cnt.iat[i, j] < MIN_N else ''}<br>({cnt.iat[i, j]}명)" if cnt.iat[i, j] else "" for j in range(rate.shape[1])]
             for i in range(rate.shape[0])]
     fig = go.Figure(go.Heatmap(
         z=rate.values, x=rate.columns.astype(str), y=rate.index.astype(str), text=text, texttemplate='%{text}',
@@ -334,8 +472,24 @@ with tab1:
     fig.update_layout(height=120 + 65 * len(rate), margin=dict(l=0, r=0, t=10, b=0),
                       yaxis=dict(autorange='reversed', type='category'), xaxis=dict(type='category'))
     st.plotly_chart(fig, width='stretch')
-    st.caption("괄호 안은 고객 수입니다. 10명 안팎인 칸은 한두 명 차이로 이탈률이 크게 움직이니 참고만 하세요."
+    st.caption(f"괄호 안은 고객 수입니다. * 표시는 {MIN_N}명 미만인 칸으로, 한두 명 차이로 이탈률이 크게 움직이니 참고만 하세요."
                + (" 만족도는 설문 응답자만 포함됩니다." if 'sat_group' in (dim_x, dim_y) else ""))
+
+    st.markdown("**두 조건만 보면 충분할까?**")
+    sets = compare_factor_sets(raw)
+    steps = sets['steps']
+    fig = go.Figure(go.Scatter(
+        x=[f"{n}개<br>+{f}" if n > 1 else f"1개<br>{f}" for n, f, _ in steps], y=[v for *_, v in steps],
+        mode='lines+markers+text', line=dict(color=C_LOW, width=2), marker=dict(size=9),
+        text=[f"{v:.3f}" for *_, v in steps], textposition='top center', cliponaxis=False,
+        hovertemplate='%{x}<br>ROC-AUC %{y:.3f}<extra></extra>'))
+    fig.update_layout(height=300, margin=dict(l=0, r=0, t=20, b=0), showlegend=False,
+                      yaxis=dict(title='예측력(ROC-AUC)', range=[0.5, 1]), xaxis=dict(type='category', tickangle=0))
+    st.plotly_chart(fig, width='stretch')
+    st.caption(f"예측에 가장 도움이 되는 조건부터 하나씩 더한 결과입니다. 0.5는 찍는 수준, 1은 완벽한 구분을 뜻합니다. "
+               f"두 조건일 때 {steps[1][2]:.3f}, 여섯 조건을 모두 쓰면 {steps[-1][2]:.3f}입니다. "
+               f"조건끼리 서로 영향을 키우는 효과까지 모델에 넣으면 {sets['interact']:.3f}"
+               + ("로 더 좋아지지 않았습니다." if sets['interact'] <= steps[-1][2] else "입니다."))
 
     st.divider()
     st.subheader("가설 검증 요약")
@@ -493,3 +647,89 @@ with tab4:
                           xaxis=dict(title='중요도(%, 합계 100)', range=[0, imp.max() * 118]))
         st.plotly_chart(fig, width='stretch')
         st.caption("같은 뜻의 열은 하나로 합쳤습니다. 예를 들어 요금제 3개 열과 구독료는 '요금제·구독료'로 묶었습니다.")
+
+    st.divider()
+    st.subheader("변수끼리 서로 겹치지는 않을까?")
+    u1, u2 = st.columns([3, 2])
+    with u1:
+        st.markdown("**변수 간 상관계수**")
+        num_ko = {'tenure_months': '구독 기간', 'monthly_fee': '구독료', 'weekly_watch_hours': '시청 시간',
+                  'support_tickets': '문의 횟수', 'satisfaction_score': '만족도', 'age': '나이', 'churn': '이탈 여부'}
+        cor = eda[list(num_ko)].corr().rename(index=num_ko, columns=num_ko)
+        fig = go.Figure(go.Heatmap(
+            z=cor.values, x=cor.columns, y=cor.index, text=cor.round(2).values, texttemplate='%{text:.2f}',
+            colorscale=[[0, C_LOW], [0.5, '#f0efec'], [1, C_HIGH]], zmin=-1, zmax=1, xgap=2, ygap=2,
+            hovertemplate='%{y} · %{x}: %{z:.2f}<extra></extra>'))
+        fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0), yaxis=dict(autorange='reversed'))
+        st.plotly_chart(fig, width='stretch')
+        st.caption("1이나 -1에 가까울수록 함께 움직이고, 0에 가까우면 관련이 적습니다.")
+    with u2:
+        st.markdown("**변수별 겹침 정도(VIF)**")
+        vif = vif_table(raw)
+        vif_ko = {'plan_type_Premium': '요금제: Premium', 'plan_type_Standard': '요금제: Standard',
+                  'gender_Female': '성별', 'payment_method_Unknown': '결제 수단: 미등록',
+                  'payment_method_Mobile_Pay': '결제 수단: 간편결제',
+                  'payment_method_Bank_Transfer': '결제 수단: 계좌이체', 'tenure_months': '구독 기간',
+                  'monthly_fee': '구독료', 'weekly_watch_hours': '시청 시간', 'support_tickets': '문의 횟수',
+                  'satisfaction_score': '만족도', 'age': '나이'}
+        st.dataframe(pd.DataFrame({'변수': [vif_ko.get(c, c) for c in vif.index], 'VIF': vif.to_numpy()}),
+                     hide_index=True, width='stretch', height=380,
+                     column_config={'VIF': st.column_config.NumberColumn(format="%.1f")})
+        st.caption("1이면 겹치지 않고, 보통 10 이상이면 많이 겹친다고 봅니다.")
+    st.markdown(f"""
+- 로지스틱 회귀는 모든 변수를 한꺼번에 넣고, 다른 조건이 같을 때의 영향을 계산합니다.
+- 요금제와 구독료는 서로 많이 겹치는 정보라서 점수의 이유를 보여 줄 때 하나로 묶었습니다. 구독료를 빼고 다시 예측해도 ROC-AUC는 {sets['steps'][-1][2]:.3f}에서 {sets['no_fee']:.3f}입니다.
+- 문의 횟수와 만족도도 상관계수 {cor.loc['문의 횟수', '만족도']:.2f}로 함께 움직입니다. 그래서 두 변수의 영향은 따로 떼기보다 함께 보는 편이 안전합니다.
+""")
+
+# ------------------------------------------
+# TAB 5. 추가로 필요한 데이터
+# ------------------------------------------
+with tab5:
+    st.subheader("지금 데이터로는 답할 수 없는 질문")
+    st.caption("현재 CSV에는 해지 이유, 요금제 변경 이력, 마지막 시청일 열이 없습니다. 아래는 수치가 아니라 앞으로 모아야 할 항목입니다.")
+    st.table(pd.DataFrame([
+        ['왜 해지했을까?', '해지 이유, 해지일', '시청 시간·요금제·구독 기간 그룹별 해지 이유 비율'],
+        ['안 본 지 얼마나 됐을 때 해지할까?', '마지막 시청일, 해지를 결심한 시점', '미시청 기간별 해지 비율'],
+        ['누가 하위 요금제로 내려갈까?', '변경 전·후 요금제, 변경일, 변경 이유', '요금제 전환율, 다운그레이드 후 해지율'],
+        ['시청이 줄면 해지로 이어질까?', '고객별 주간 시청 시간 기록', '시청 감소 폭별 해지율'],
+    ], columns=['질문', '필요한 데이터', '만들 수 있는 지표']).set_index('질문'))
+
+    st.subheader("설문 초안")
+    st.caption("모두 객관식이고 선택 응답입니다. 고객 ID와 함께 저장하면 지금 데이터의 시청 시간·요금제 그룹과 연결해 볼 수 있습니다.")
+    v1, v2 = st.columns(2)
+    with v1:
+        st.markdown("""
+**해지할 때**
+
+1. 해지하는 가장 큰 이유는 무엇인가요? (1개 선택)
+    - 볼 만한 콘텐츠가 없어서
+    - 요금이 부담돼서
+    - 시청할 시간이 없어서
+    - 다른 OTT로 옮기려고
+    - 앱 오류나 화질이 불편해서
+    - 고객센터 답변이 만족스럽지 않아서
+    - 보고 싶던 콘텐츠를 다 봐서
+    - 기타
+2. 마지막으로 시청한 지 얼마나 됐나요?
+    - 1주 이내 / 1개월 이내 / 3개월 이내 / 3개월보다 전
+3. 해지를 처음 생각한 때는 언제인가요?
+    - 오늘 / 1주 이내 / 1개월 이내 / 1개월보다 전
+4. 다시 구독한다면 무엇 때문일까요? (2개까지 선택)
+    - 새 콘텐츠 / 할인 / 더 저렴한 요금제 / 기능 개선 / 다시 구독할 생각 없음
+""")
+    with v2:
+        st.markdown("""
+**요금제를 바꿀 때**
+
+1. 요금제를 바꾸는 가장 큰 이유는 무엇인가요? (1개 선택)
+    - 요금을 줄이려고
+    - 함께 보는 사람 수가 달라져서
+    - 화질이 지금만큼 필요하지 않아서
+    - 더 좋은 화질이 필요해서
+    - 시청 시간이 줄어서
+    - 다른 OTT와 함께 쓰려고
+    - 기타
+2. 이전 요금제에서 가장 자주 쓴 혜택은 무엇인가요? (1개 선택)
+    - 고화질 / 동시 시청 / 저장해서 보기 / 거의 쓰지 않음
+""")
